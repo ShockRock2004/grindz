@@ -14,6 +14,8 @@
  * *reasoning* context per number (comparisons, trends, targets) beats more raw rows.
  */
 import { getGeminiKey } from './gemini'
+import { getGroqKey, syncGroqKey } from './groq'
+import { GROQ_MODEL } from './exercise-ai'
 import { CATALOG_BY_KEY } from '../data/catalog'
 import {
   weeklySeries,
@@ -44,6 +46,17 @@ const TIMEOUT_MS = 30_000
 const MODEL = 'gemini-3.8-flash'
 const ALIAS = 'gemini-flash-latest'
 const API = 'https://generativelanguage.googleapis.com/v1beta'
+const GROQ_API = 'https://api.groq.com/openai/v1/chat/completions'
+/**
+ * "UNAVAILABLE: This model is currently experiencing high demand" is a 503, and it is not a
+ * model or key problem: Google is shedding load and the same request usually goes through a
+ * second or two later. This file used to treat it like any other error and put it straight on
+ * screen. Rate limits (429) and the other 5xx are the same story, so all of them get retried
+ * with a short backoff before anything falls back.
+ */
+const TRANSIENT = new Set([429, 500, 502, 503, 504])
+const RETRY_DELAYS_MS = [1_000, 3_000]
+const MAX_RETRY_AFTER_S = 10
 /** Whichever model last answered, so a retired MODEL costs the fallback walk once per session, not every time. */
 let workingModel: string | null = null
 const RECENT_SESSIONS = 8
@@ -63,6 +76,8 @@ export interface AIInsightsResult {
   headline: string
   insights: AIInsight[]
   focus: string
+  /** Who wrote it. Missing on results cached before the Groq fallback existed, which were all Gemini. */
+  provider?: 'gemini' | 'groq'
 }
 
 /** Everything Gemini is given. Every field is a pre-computed aggregate — never a raw set row. */
@@ -230,16 +245,14 @@ async function discoverFlashModel(key: string): Promise<string | null> {
   }
 }
 
-async function post(model: string, key: string, body: string): Promise<Response> {
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+
+/** One POST under the shared timeout. A network failure or a timeout throws GENERIC. */
+async function send(url: string, init: { headers: Record<string, string>; body: string }): Promise<Response> {
   const ctl = new AbortController()
   const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS)
   try {
-    return await fetch(`${API}/models/${model}:generateContent?key=${encodeURIComponent(key)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body,
-      signal: ctl.signal,
-    })
+    return await fetch(url, { ...init, method: 'POST', signal: ctl.signal })
   } catch {
     throw new Error(GENERIC)
   } finally {
@@ -247,11 +260,41 @@ async function post(model: string, key: string, body: string): Promise<Response>
   }
 }
 
-/** One request to Gemini, plus the retired-model fallback walk described above MODEL. */
-export async function generateInsights(payload: InsightsPayload): Promise<AIInsightsResult> {
-  const key = await getGeminiKey()
-  if (!key) throw new Error(NO_KEY)
+/** `send`, retried with backoff on a TRANSIENT status. A short Retry-After from the server wins. */
+async function sendWithRetry(url: string, init: { headers: Record<string, string>; body: string }): Promise<Response> {
+  let res = await send(url, init)
+  for (const delay of RETRY_DELAYS_MS) {
+    if (!TRANSIENT.has(res.status)) break
+    const after = Number(res.headers.get('retry-after'))
+    await sleep(after > 0 && after <= MAX_RETRY_AFTER_S ? after * 1000 : delay)
+    res = await send(url, init)
+  }
+  return res
+}
 
+function postGemini(model: string, key: string, body: string): Promise<Response> {
+  return sendWithRetry(`${API}/models/${model}:generateContent?key=${encodeURIComponent(key)}`, {
+    headers: { 'Content-Type': 'application/json' },
+    body,
+  })
+}
+
+/** The model's JSON text as a clamped result, or GENERIC when it is missing or unusable. */
+function parseResult(text: string | undefined): AIInsightsResult {
+  if (!text) throw new Error(GENERIC)
+  let parsed: Record<string, unknown>
+  try {
+    parsed = JSON.parse(text) as Record<string, unknown>
+  } catch {
+    throw new Error(GENERIC)
+  }
+  const result = toResult(parsed)
+  if (!result.headline || !result.insights.length) throw new Error(GENERIC)
+  return result
+}
+
+/** Gemini, retried on transient errors, plus the retired-model fallback walk described above MODEL. */
+async function fromGemini(key: string, payload: InsightsPayload): Promise<AIInsightsResult> {
   const body = JSON.stringify({
     systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
     contents: [{ role: 'user', parts: [{ text: JSON.stringify(payload) }] }],
@@ -260,14 +303,14 @@ export async function generateInsights(payload: InsightsPayload): Promise<AIInsi
 
   let model = workingModel ?? MODEL
   const tried = new Set([model])
-  let res = await post(model, key, body)
+  let res = await postGemini(model, key, body)
   // 404 is how Gemini reports a retired or unknown model id. Anything else is not a model problem.
   while (res.status === 404) {
     const next = tried.has(ALIAS) ? await discoverFlashModel(key) : ALIAS
     if (!next || tried.has(next)) break
     tried.add(next)
     model = next
-    res = await post(model, key, body)
+    res = await postGemini(model, key, body)
   }
   if (res.ok) workingModel = model
 
@@ -287,17 +330,55 @@ export async function generateInsights(payload: InsightsPayload): Promise<AIInsi
   }
 
   const j = (await res.json().catch(() => null)) as { candidates?: { content?: { parts?: { text?: string }[] } }[] } | null
-  const text = j?.candidates?.[0]?.content?.parts?.[0]?.text
-  if (!text) throw new Error(GENERIC)
+  return parseResult(j?.candidates?.[0]?.content?.parts?.[0]?.text)
+}
 
-  let parsed: Record<string, unknown>
+/**
+ * The Groq fallback: same prompt, same pre-computed payload, the model exercise-ai.ts already
+ * uses. Groq's json_object mode guarantees valid JSON but not the schema, so the schema rides
+ * in the prompt and toResult clamps whatever comes back exactly as it does for Gemini.
+ */
+async function fromGroq(key: string, payload: InsightsPayload): Promise<AIInsightsResult> {
+  const res = await sendWithRetry(GROQ_API, {
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    body: JSON.stringify({
+      model: GROQ_MODEL,
+      temperature: 0.4,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: `${SYSTEM_PROMPT}\n\nThe JSON schema to match:\n${JSON.stringify(RESPONSE_SCHEMA)}` },
+        { role: 'user', content: JSON.stringify(payload) },
+      ],
+    }),
+  })
+  if (!res.ok) throw new Error(GENERIC)
+  const j = (await res.json().catch(() => null)) as { choices?: { message?: { content?: string } }[] } | null
+  return parseResult(j?.choices?.[0]?.message?.content)
+}
+
+/**
+ * Gemini first. If it still fails after its retries, for any reason (overloaded, a bad key, an
+ * unusable reply), the user's Groq key gets the same request when they have one. The screen
+ * only shows an error when both fail, and it leads with Gemini's, because Gemini is the key
+ * this screen asks the user to set up.
+ */
+export async function generateInsights(payload: InsightsPayload): Promise<AIInsightsResult> {
+  const key = await getGeminiKey()
+  if (!key) throw new Error(NO_KEY)
+
+  let geminiErr: Error
   try {
-    parsed = JSON.parse(text) as Record<string, unknown>
-  } catch {
-    throw new Error(GENERIC)
+    return { ...(await fromGemini(key, payload)), provider: 'gemini' }
+  } catch (e) {
+    geminiErr = e instanceof Error ? e : new Error(GENERIC)
   }
 
-  const result = toResult(parsed)
-  if (!result.headline || !result.insights.length) throw new Error(GENERIC)
-  return result
+  // The cached Groq key is only refreshed when Settings opens, so a fresh device may not have it yet.
+  const groqKey = (await getGroqKey()) || (await syncGroqKey())
+  if (!groqKey) throw geminiErr
+  try {
+    return { ...(await fromGroq(groqKey, payload)), provider: 'groq' }
+  } catch {
+    throw new Error(`${geminiErr.message} The Groq fallback failed too.`)
+  }
 }
