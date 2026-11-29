@@ -16,7 +16,8 @@ export const NO_KEY = 'Add your Groq API key in Settings to check exercises.'
 const BAD_KEY = "Your Groq API key isn't working. Check it in Settings."
 const GENERIC = "Couldn't check that exercise. You can still save it."
 const TIMEOUT_MS = 30_000
-const MODEL = 'llama-3.3-70b-versatile'
+/** Also the AI Insights fallback when Gemini is down (ai-insights.ts), so there is one Groq id to bump. */
+export const GROQ_MODEL = 'llama-3.3-70b-versatile'
 
 /*
  * Length floors for the generated coaching text, measured from the 34 built-in form cues and
@@ -140,7 +141,7 @@ async function askGroq(
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
       body: JSON.stringify({
-        model: MODEL,
+        model: GROQ_MODEL,
         temperature: opts.temperature ?? 0.2,
         response_format: { type: 'json_object' },
         messages: [
